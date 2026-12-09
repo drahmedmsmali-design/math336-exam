@@ -31,6 +31,13 @@ src=stage/"MATH336_Secure_Exam"
 if not (src/"server.py").is_file():raise RuntimeError("Missing entry point")
 app=root/"app"
 shutil.rmtree(app,ignore_errors=True);src.rename(app);shutil.rmtree(stage)
+# Presentation-only adjustment, applied after authenticating the original release.
+js_path=app/"public"/"exam.js"
+js=js_path.read_text(encoding="utf-8")
+if js.count(" (Saudi time)")!=1:raise RuntimeError("Expected schedule label missing")
+js=js.replace(" (Saudi time)","").replace("'Exam opens '+dt(w.open)","(w.now>=w.open&&w.now<=w.latestStart?'Exam is open':'Exam opens '+dt(w.open))")
+js_path.write_text(js,encoding="utf-8")
+
 state=Path(os.environ["EXAM_DATA_DIR"]);state.mkdir(parents=True,exist_ok=True)
 os.chown(state,10001,10001);os.chmod(state,0o700)
 os.chown(root,0,0);os.chmod(root,0o711);os.chmod(archive,0o600)
@@ -52,7 +59,9 @@ if server.DEV or len(server.ADMIN)<16 or not 16<=len(server.PASSWORD.encode())<=
     raise RuntimeError("Invalid production configuration")
 assert len(server.ROSTER)==15 and len(set(server.ASSIGN.values()))==15
 assert len(server.BANK["versions"])==15 and all(len(v)==30 for v in server.BANK["versions"])
-assert server.OPEN==1796835600000 and server.CLOSE==1796841000000
+assert server.OPEN==server.parse_time(os.environ["EXAM_OPEN_AT"]) and server.CLOSE==server.parse_time(os.environ["EXAM_CLOSE_AT"]) and server.CLOSE-server.OPEN>=server.DURATION
+assert server.TEST_ID=="213006" and server.TEST_LIMIT==10
+assert " (Saudi time)" not in (app/"public"/"exam.js").read_text(encoding="utf-8")
 with server.connect() as c:
     assert c.execute("PRAGMA quick_check").fetchone()[0]=="ok"
 assert all(server.professor_model_page(v).count(b'<section class="question">')==30 for v in range(1,16))
