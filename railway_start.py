@@ -43,4 +43,26 @@ for k in list(os.environ):
 print("MATH336 V5 release integrity verified.",flush=True)
 os.chdir(app)
 os.setgroups([]);os.setgid(10001);os.setuid(10001)
-os.execv(sys.executable,[sys.executable,str(app/"server.py")])
+os.environ["HOME"]="/home/exam"
+os.environ["XDG_CACHE_HOME"]=str(state/"cache")
+Path(os.environ["XDG_CACHE_HOME"]).mkdir(exist_ok=True)
+sys.path.insert(0,str(app))
+import server
+if server.DEV or len(server.ADMIN)<16 or not 16<=len(server.PASSWORD.encode())<=40 or server.ADMIN==server.PASSWORD or not server.ORIGIN.startswith("https://"):
+    raise RuntimeError("Invalid production configuration")
+assert len(server.ROSTER)==15 and len(set(server.ASSIGN.values()))==15
+assert len(server.BANK["versions"])==15 and all(len(v)==30 for v in server.BANK["versions"])
+assert server.OPEN==1796835600000 and server.CLOSE==1796841000000
+with server.connect() as c:
+    assert c.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+assert all(server.professor_model_page(v).count(b'<section class="question">')==30 for v in range(1,16))
+class ReadyHandler(server.Handler):
+    def do_GET(self):
+        if self.path=="/health":
+            return self.send({"ok":True})
+        return super().do_GET()
+import threading
+threading.Thread(target=server.sweep,daemon=True).start()
+print("MATH336 READY: authenticated archive, schedule, persistent database, 15 unique models and 450 question instances verified.",flush=True)
+server.ThreadingHTTPServer((os.getenv("HOST","0.0.0.0"),int(os.getenv("PORT","8137"))),ReadyHandler).serve_forever()
+
