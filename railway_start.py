@@ -49,6 +49,21 @@ code=replace_once(code,"not OPEN<=t<=CLOSE-DURATION","not OPEN<=t<=LATEST_START"
 code=replace_once(code,"'latestStart':CLOSE-DURATION if CLOSE else 0","'latestStart':LATEST_START")
 # Require an explicit affirmative declaration for new admissions; preserve existing attempts.
 code=replace_once(code,"    limit=admission(c,sid)","    if b.get('integrityAccepted') is not True:raise Problem('Accept the declaration and continue. If your page was opened before the update, reload it before starting.',403)\n    limit=admission(c,sid)")
+# Isolated faculty review mode; no production roster lookup or database access.
+code=replace_once(code,"PASSWORD=os.getenv('EXAM_REPORT_PASSWORD','');","REVIEW=ContextVar('faculty_review',default=False)\nREVIEW_DB=DATA/'faculty_review.sqlite3'\nREVIEW_PATH='/review/'+os.environ['EXAM_REVIEW_KEY']\nREVIEW_PASSWORD=os.environ['EXAM_REVIEW_REPORT_PASSWORD']\nPASSWORD=os.getenv('EXAM_REPORT_PASSWORD','');")
+code=replace_once(code,"if PRACTICE.get():return now()+DURATION","if PRACTICE.get() or REVIEW.get():return now()+DURATION")
+code=replace_once(code,"sqlite3.connect(PRACTICE_DB if PRACTICE.get() else DB,","sqlite3.connect(REVIEW_DB if REVIEW.get() else (PRACTICE_DB if PRACTICE.get() else DB),")
+code=code.replace("ROSTER.get(r['id'],{}).get('absence','')","'' if REVIEW.get() else ROSTER.get(r['id'],{}).get('absence','')")
+code=replace_once(code,"if sid not in ROSTER and sid!=TEST_ID:raise Problem('University ID is not registered for this exam.',403)","if not REVIEW.get() and sid not in ROSTER and sid!=TEST_ID:raise Problem('University ID is not registered for this exam.',403)")
+code=replace_once(code,"registered=(ROSTER.get(sid,{}).get('name') or '').strip()","registered='' if REVIEW.get() else (ROSTER.get(sid,{}).get('name') or '').strip()")
+code=replace_once(code,"if sid==TEST_ID else sid","if sid==TEST_ID or REVIEW.get() else sid")
+code=replace_once(code,"if count >= (TEST_LIMIT if sid==TEST_ID else 1):","if not REVIEW.get() and count >= (TEST_LIMIT if sid==TEST_ID else 1):")
+code=replace_once(code,"'attendance':ROSTER.get(sid,{}).get('absence','')","'attendance':'' if REVIEW.get() else ROSTER.get(sid,{}).get('absence','')")
+code=replace_once(code,"if sid==TEST_ID else ASSIGN[sid]","if sid==TEST_ID or REVIEW.get() else ASSIGN[sid]")
+code=replace_once(code,"derive(PASSWORD.encode())","derive((REVIEW_PASSWORD if REVIEW.get() else PASSWORD).encode())")
+code=replace_once(code,"user_pw=PASSWORD,","user_pw=REVIEW_PASSWORD if REVIEW.get() else PASSWORD,")
+code=replace_once(code,'{"PRACTICE ONLY · " if PRACTICE.get() else ""}','{"FACULTY REVIEW ONLY · " if REVIEW.get() else ("PRACTICE ONLY · " if PRACTICE.get() else "")}')
+code=replace_once(code,'{"PRACTICE" if PRACTICE.get() else "MATH336"}','{"REVIEW" if REVIEW.get() else ("PRACTICE" if PRACTICE.get() else "MATH336")}')
 server_path.write_text(code,encoding="utf-8")
 html_path=app/"public"/"Interactive_Exam.html"
 page=html_path.read_text(encoding="utf-8")
@@ -120,11 +135,44 @@ assert " (Saudi time)" not in (app/"public"/"exam.js").read_text(encoding="utf-8
 with server.connect() as c:
     assert c.execute("PRAGMA quick_check").fetchone()[0]=="ok"
 assert all(server.professor_model_page(v).count(b'<section class="question">')==30 for v in range(1,16))
+# Initialize only the new review database; do not modify official attempts.
+assert len(server.REVIEW_PATH.rsplit('/',1)[1])>=24
+assert 16<=len(server.REVIEW_PASSWORD.encode())<=40 and server.REVIEW_PASSWORD not in (server.ADMIN,server.PASSWORD)
+review_context=server.REVIEW.set(True)
+try:
+    server.initialize_db()
+    with server.connect() as db:assert db.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+finally:server.REVIEW.reset(review_context)
+assert server.REVIEW_DB not in (server.DB,server.PRACTICE_DB)
 class ReadyHandler(server.Handler):
     def do_GET(self):
-        if self.path=="/health":
-            return self.send({"ok":True})
+        if self.path=="/health":return self.send({"ok":True})
+        path=self.path.split("?",1)[0]
+        review=server.REVIEW_PATH
+        if path in (review,review+"/",review+"/exam.js",review+"/api/window"):
+            if not self.transport_ok():return
+            if path.endswith("/api/window"):return self.send({"open":0,"close":0,"latestStart":0,"preview":True,"now":server.now()})
+            if path.endswith("/exam.js"):
+                js=(app/"public"/"exam.js").read_text(encoding="utf-8")
+                js=js.replace("'/api/","'"+review+"/api/").replace("math336_resume:","math336_faculty_review:").replace("Local preview only","Faculty review - open at any time; 75 minutes per attempt")
+                return self.send(js.encode(),mime="text/javascript; charset=utf-8")
+            page=(app/"public"/"Interactive_Exam.html").read_text(encoding="utf-8")
+            page=page.replace('src="/exam.js"','src="'+review+'/exam.js"').replace("<body>",'<body><div style="background:#155e63;color:white;text-align:center;padding:12px;font-weight:bold">FACULTY REVIEW ONLY · نسخة مستقلة لمراجعة الزملاء · Use fictitious names and IDs, not student data.</div>',1)
+            page=page.replace("15 distinct models for the 15 registered students","15 examination models · faculty review").replace("Access is restricted to registered students. Digits only.","Choose any 3–15 digit review ID; no registration required.").replace("Each registered student receives a distinct model.","Review models are selected from the same 15-model bank.").replace("Up to 75 minutes &mdash; the timer ends no later than 21:30. Late starts receive the remaining time only.","75 minutes from the start of your attempt.").replace("The countdown starts when Question 1 is displayed and cannot continue past 21:30.","The countdown starts when Question 1 is displayed.").replace('id="proctorOpt" checked','id="proctorOpt"').replace("Click to reveal my registered absence rate","Attendance not applicable to faculty review").replace("Enter your university ID","Choose a fictitious numeric review ID")
+            return self.send(page.encode(),mime="text/html; charset=utf-8")
         return super().do_GET()
+    def do_POST(self):
+        prefix=server.REVIEW_PATH+"/api/"
+        if not self.path.startswith(prefix):return super().do_POST()
+        suffix=self.path[len(prefix):]
+        if suffix not in ("access","begin","save","submit","download/pdf","download/report"):
+            return self.send({"error":"Not found"},404)
+        tok=server.REVIEW.set(True)
+        try:
+            self.path="/api/"+suffix
+            return super().do_POST()
+        finally:server.REVIEW.reset(tok)
+print("MATH336 FACULTY REVIEW READY: separate database, unrestricted review identities, 75-minute independent timer, separate report password.",flush=True)
 import threading
 threading.Thread(target=server.sweep,daemon=True).start()
 print("MATH336 READY: authenticated archive, schedule, persistent database, 15 unique models and 450 question instances verified.",flush=True)
